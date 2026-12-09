@@ -128,3 +128,10 @@ You do **not** need a 150 GB full LineageOS sync. The binaries build standalone 
 - **`intercept=false` after reboot:** Run `scripts/checkhal4.sh`. If `exynos9611 maps: 0` / `default maps: 4`, check `logcat` for `tcontext=u:object_r:unlabeled` — make sure `.so` files have `u:object_r:vendor_file:s0`.
 - **No sound / stuck tone after experimenting:** Reboot to reset the Exynos Calliope ABOX DSP, or run `scripts/restoremix.sh` if mixer controls were altered manually.
 - **Official EzCall reports handset isolation warning on a future update:** Verify `checkhal4.sh` shows the patched Exynos HAL is loaded (not `default`). If an upstream EzCall update adds a new device-specific check, inspect `logcat -s EzcallRelay` and check `journey.md`.
+
+---
+
+## License & Credits
+
+- Patch, build scripts, and documentation are licensed under the [Apache License 2.0](LICENSE) (matching upstream AOSP / [LineageOS `android_hardware_samsung_slsi-linaro_exynos`](https://github.com/LineageOS/android_hardware_samsung_slsi-linaro_exynos)).
+- Built and tested for [EzCall](https://github.com/ehsatn/EZcall) on [Parbindar7's LineageOS 24.0 (`a51`)](https://github.com/Parbindar7/OTA/releases/tag/LineageOS_24-10-2026). Stock vendor XML configs under `source/stock/` originate from that ROM build.
