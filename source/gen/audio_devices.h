@@ -1,0 +1,94 @@
+/*
+ * Unified Exynos Audio HAL / Proxy Device & Modifier Definitions
+ *
+ * Keeps audio.primary.exynos9611.so (audiohal) and libaudioproxy.so
+ * (audiohal_comv1) 100% ABI-compatible on device_type, modifier_type,
+ * and the playback/capture boundary (DEVICE_MAIN_MIC).
+ */
+
+#ifndef __EXYNOS_AUDIOHAL_DEVICE_H__
+#define __EXYNOS_AUDIOHAL_DEVICE_H__
+
+typedef enum {
+    DEVICE_MIN                    = 0,
+
+    // Playback Devices (all playback devices must stay < DEVICE_MAIN_MIC)
+    DEVICE_EARPIECE               = 0,
+    DEVICE_HANDSET                = DEVICE_EARPIECE,
+    DEVICE_SPEAKER,
+    DEVICE_HEADSET,
+    DEVICE_HEADPHONE,
+    DEVICE_SPEAKER_AND_HEADSET,
+    DEVICE_SPEAKER_AND_HEADPHONE,
+    DEVICE_BT_HEADSET,
+    DEVICE_BT_SCO_HEADSET         = DEVICE_BT_HEADSET,
+    DEVICE_FM_EXTERNAL,
+    DEVICE_SPEAKER_AND_BT_HEADSET,
+    DEVICE_SPEAKER_AND_BT_SCO_HEADSET = DEVICE_SPEAKER_AND_BT_HEADSET,
+    DEVICE_USB_HEADSET,
+    DEVICE_AUX_DIGITAL,
+    DEVICE_LINE_OUT,
+    DEVICE_SPEAKER_AND_LINEOUT,
+    DEVICE_SPEAKER_AND_USB_HEADSET,
+    DEVICE_SPEAKER_DEX,
+    DEVICE_SPEAKER_DUAL,
+    DEVICE_SPEAKER_GAMING,
+    DEVICE_SPEAKER2,
+#ifdef SUPPORT_BTA2DP_OFFLOAD
+    DEVICE_BT_A2DP_HEADPHONE,
+    DEVICE_SPEAKER_AND_BT_A2DP_HEADPHONE,
+#endif
+
+    // Special Playback Devices
+    DEVICE_CALL_FWD,
+
+    // Capture Devices (all capture devices are >= DEVICE_MAIN_MIC)
+    DEVICE_MAIN_MIC,
+    DEVICE_HEADSET_MIC,
+    DEVICE_HEADSET_MAIN_MIC,
+    DEVICE_BT_HEADSET_MIC,
+    DEVICE_BT_SCO_HEADSET_MIC     = DEVICE_BT_HEADSET_MIC,
+    DEVICE_BT_NREC_HEADSET_MIC,
+    DEVICE_USB_HEADSET_MIC,
+
+    DEVICE_HANDSET_MIC,
+    DEVICE_SPEAKER_MIC,
+    DEVICE_HEADPHONE_MIC,
+    DEVICE_SPEAKER_DEX_MIC,
+    DEVICE_SPEAKER_GAMING_MIC,
+
+    DEVICE_SUB_MIC,
+    DEVICE_STEREO_MIC,
+    DEVICE_QUAD_MIC,
+    DEVICE_FULL_MIC,
+    DEVICE_USB_FULL_MIC,
+    DEVICE_USB_HCO_MIC,
+    DEVICE_HCO_MIC,
+    DEVICE_VCO_MIC,
+
+    DEVICE_FM_TUNER,
+    DEVICE_LINE_OUT_MIC,
+
+    DEVICE_NONE,
+    DEVICE_MAX,
+    DEVICE_CNT                    = DEVICE_MAX
+} device_type;
+
+typedef enum {
+    MODIFIER_MIN          = 0,
+
+    /* Playback / RX modifiers */
+    MODIFIER_BT_SCO_RX_NB = 0,
+    MODIFIER_BT_SCO_RX_WB,
+    MODIFIER_BT_A2DP_PLAYBACK,
+
+    /* Capture / TX modifiers */
+    MODIFIER_BT_SCO_TX_NB,
+    MODIFIER_BT_SCO_TX_WB,
+
+    MODIFIER_NONE,
+    MODIFIER_MAX,
+    MODIFIER_CNT          = MODIFIER_MAX
+} modifier_type;
+
+#endif  // __EXYNOS_AUDIOHAL_DEVICE_H__

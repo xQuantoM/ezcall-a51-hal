@@ -1,0 +1,53 @@
+#ifndef AUDIO_MIXER_H
+#define AUDIO_MIXER_H
+#include <audio_route/audio_route.h>
+/* Reconstructed generated header: mixer control name macros.
+ * Values verified against on-device mixer dump where controls exist;
+ * nonexistent controls are harmless (proxy logs and continues). */
+
+#define MIXER_ON  1
+#define MIXER_OFF 0
+
+#define MIXER_CTL_ABOX_SIFS0_SWITCH     "ABOX SIFS0 Switch"
+#define MIXER_CTL_ABOX_SIFS0_SAMPLERATE "ABOX SIFS0 rate"
+#define MIXER_CTL_ABOX_SIFS0_WIDTH      "ABOX SIFS0 width"
+#define MIXER_CTL_ABOX_SIFS0_CHANNEL    "ABOX SIFS0 channel"
+#define MIXER_CTL_ABOX_UAIF0_SWITCH     "ABOX UAIF0 Switch"
+#define MIXER_CTL_ABOX_UAIF0_SAMPLERATE "ABOX UAIF0 rate"
+#define MIXER_CTL_ABOX_UAIF0_WIDTH      "ABOX UAIF0 width"
+#define MIXER_CTL_ABOX_UAIF0_CHANNEL    "ABOX UAIF0 channel"
+#define MIXER_CTL_ABOX_UAIF1_SWITCH     "ABOX UAIF1 Switch"
+#define MIXER_CTL_ABOX_UAIF1_SAMPLERATE "ABOX UAIF1 rate"
+#define MIXER_CTL_ABOX_UAIF1_WIDTH      "ABOX UAIF1 width"
+#define MIXER_CTL_ABOX_UAIF1_CHANNEL    "ABOX UAIF1 channel"
+#define MIXER_CTL_ABOX_UAIF2_SWITCH     "ABOX UAIF2 Switch"
+#define MIXER_CTL_ABOX_UAIF2_SAMPLERATE "ABOX UAIF2 rate"
+#define MIXER_CTL_ABOX_UAIF2_WIDTH      "ABOX UAIF2 width"
+#define MIXER_CTL_ABOX_UAIF2_CHANNEL    "ABOX UAIF2 channel"
+#define MIXER_CTL_ABOX_UAIF3_SWITCH     "ABOX UAIF3 Switch"
+#define MIXER_CTL_ABOX_UAIF3_SAMPLERATE "ABOX UAIF3 rate"
+#define MIXER_CTL_ABOX_UAIF3_WIDTH      "ABOX UAIF3 width"
+#define MIXER_CTL_ABOX_UAIF3_CHANNEL    "ABOX UAIF3 channel"
+
+#define MIXER_CTL_ABOX_USB_CLOCKSOURCE  "ABOX USB Clocksource"
+#define MIXER_CTL_ABOX_USB_IN_ASYNC     "ABOX USB IN Async"
+#define MIXER_CTL_ABOX_USB_OUT_ASYNC    "ABOX USB OUT Async"
+#define MIXER_CTL_ABOX_MMAP_OUT_VOLUME_CONTROL "ABOX MMAP OUT Volume"
+#define MIXER_CTL_ABOX_DEBUG_LEVEL      "ABOX Debug Level"
+#define MIXER_CTL_DP_SUP_CHANNEL        "ABOX DP Channel"
+#define MIXER_CTL_DP_SUP_SAMPLERATE     "ABOX DP Rate"
+#define MIXER_CTL_DP_SUP_WIDTH          "ABOX DP Width"
+#define MIXER_CTL_ABOX_A2DP_SUSPEND_PARAMS "ABOX A2DP Suspend Params"
+#define MIXER_CTL_ABOX_A2DP_SUSPEND_PARAMS_CNT 2
+#define MIXER_CTL_ABOX_NREC_CONTROL_PARAMS_CNT 4
+
+#define OFFLOAD_UPSCALE_CONTROL_NAME "ABOX Offload Upscale"
+#define OFFLOAD_VOLUME_CONTROL_NAME "ComprTx0 Volume"
+#define CALL_VOLUME_CONTROL_NAME "ABOX Voice Volume"
+#define CALL_TX_MUTE_CONTROL_NAME "ABOX Call TX Mute"
+#define CALL_RX_MUTE_CONTROL_NAME "ABOX Call RX Mute"
+#define COMPRESS_PLAYBACK_VOLUME_MAX 4096
+#define MMAP_PLAYBACK_VOLUME_MAX 4096
+#define CALL_PLAYBACK_VOLUME_MAX 5
+
+#endif

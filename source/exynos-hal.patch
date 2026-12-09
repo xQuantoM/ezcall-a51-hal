@@ -1,0 +1,688 @@
+diff --git a/libaudio/audiohal/audio_hw.c b/libaudio/audiohal/audio_hw.c
+index c5cfb4b..404a45e 100644
+--- a/libaudio/audiohal/audio_hw.c
++++ b/libaudio/audiohal/audio_hw.c
+@@ -818,6 +818,58 @@ static int get_active_capture_count(struct audio_device *adev)
+     return active_count;
+ }
+ 
++static useconds_t stream_pace_us(size_t bytes, uint32_t rate, uint32_t ch_count, audio_format_t fmt)
++{
++    size_t bps = audio_bytes_per_sample(fmt);
++    if (rate == 0 || ch_count == 0 || bps == 0)
++        return 20000;
++    size_t frame_bytes = ch_count * bps;
++    uint64_t us = ((uint64_t)(bytes / frame_bytes) * 1000000ULL) / rate;
++    if (us < 5000) us = 5000;
++    if (us > 100000) us = 100000;
++    return (useconds_t)us;
++}
++
++/* Caller must hold adev->lock */
++static bool has_other_active_incall_music(struct audio_device *adev, struct stream_out *exclude)
++{
++    struct listnode *n;
++    list_for_each(n, &adev->playback_list) {
++        struct playback_stream *ps = node_to_item(n, struct playback_stream, node);
++        if (ps && ps->out && ps->out != exclude &&
++            ps->out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC &&
++            ps->out->common.stream_status != STATUS_STANDBY) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* Caller must hold adev->lock */
++static void set_incall_music_active(struct audio_device *adev, bool active)
++{
++    adev->incallmusic_on = active;
++    if (adev->voice) {
++        /* While injecting via SIFS2->NSRC1, physical mic (UAIF0) is disconnected and local
++         * earpiece/speaker codecs are OFF in incall_music-* paths:
++         * - keep RIL TX unmuted so injected uplink is not silenced;
++         * - keep RIL RX at full scale (1.0f) so EzCall's local volume mute (0.0f) does not
++         *   attenuate the modem downlink captured via UAIF4->WDMA1.
++         * On exit, restore adev->mic_mute and adev->voice_volume for normal calls. */
++        voice_set_mic_mute(adev->voice, active ? false : adev->mic_mute);
++        if (voice_is_call_active(adev->voice))
++            voice_set_volume(adev->voice, active ? 1.0f : adev->voice_volume);
++    }
++}
++
++static const char *audiomode_name(audio_mode_t mode)
++{
++    int idx = (int)mode;
++    if (idx >= 0 && idx < AUDIO_MODE_CNT && audiomode_table[idx])
++        return audiomode_table[idx];
++    return "other mode";
++}
++
+ void update_call_stream(struct stream_out *out, audio_devices_t current_devices, audio_devices_t new_devices)
+ {
+     struct audio_device *adev = out->adev;
+@@ -834,7 +886,8 @@ void update_call_stream(struct stream_out *out, audio_devices_t current_devices,
+ 
+     ALOGI("%s-%s: entered", stream_table[out->common.stream_type], __func__);
+ 
+-    pthread_mutex_t *lock[ASTREAM_MAX] = {NULL, };
++    pthread_mutex_t *locks[64] = {NULL, };
++    int lock_cnt = 0;
+ 
+     if (isCallMode(adev)) {
+         cur_in_device = adev->active_capture_device;
+@@ -861,47 +914,47 @@ void update_call_stream(struct stream_out *out, audio_devices_t current_devices,
+ 
+     list_for_each_safe(node, auxi, &adev->playback_list) {
+         out_node = node_to_item(node, struct playback_stream, node);
++        bool stop_incall_exit = (out_node && out_node->out &&
++            out_node->out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC && !isCPCallMode(adev));
+         if (out_node && out_node->out &&
+-            (call_state_BT || ((cur_device == DEVICE_EARPIECE) || (new_device == DEVICE_EARPIECE)) ||
++            (stop_incall_exit || call_state_BT || ((cur_device == DEVICE_EARPIECE) || (new_device == DEVICE_EARPIECE)) ||
+             ((cur_device == DEVICE_SPEAKER) || (new_device == DEVICE_SPEAKER)))) {
+-            lock[out_node->out->common.stream_type] = &out_node->out->common.lock;
+-            if (lock[out_node->out->common.stream_type]) {
+-                pthread_mutex_lock(lock[out_node->out->common.stream_type]);
+-                 /* RDMA PCM re-open for rcv <-> other path during call or when ending call*/
+-                if ((path_changed || call_state_changed) &&
+-                    out_node->out->common.proxy_stream && out_node->out->common.stream_status != STATUS_STANDBY) {
+-                    proxy_stop_playback_stream((void *)(out_node->out->common.proxy_stream));
+-                    proxy_close_playback_stream((void *)(out_node->out->common.proxy_stream));
+-                    out_node->out->common.stream_status = STATUS_STANDBY;
+-                } else {
+-                    pthread_mutex_unlock(lock[out_node->out->common.stream_type]);
+-                    lock[out_node->out->common.stream_type] = NULL;
+-                }
++            pthread_mutex_t *m = &out_node->out->common.lock;
++            pthread_mutex_lock(m);
++            /* RDMA PCM re-open for rcv <-> other path during call or when ending call */
++            if ((path_changed || call_state_changed || stop_incall_exit) &&
++                out_node->out->common.proxy_stream && out_node->out->common.stream_status != STATUS_STANDBY &&
++                lock_cnt < 64) {
++                proxy_stop_playback_stream((void *)(out_node->out->common.proxy_stream));
++                proxy_close_playback_stream((void *)(out_node->out->common.proxy_stream));
++                out_node->out->common.stream_status = STATUS_STANDBY;
++                locks[lock_cnt++] = m;
++            } else {
++                pthread_mutex_unlock(m);
+             }
+         }
+     }
+ 
+     list_for_each_safe(node, auxi, &adev->capture_list) {
+-    in_node = node_to_item(node, struct capture_stream, node);
+-        if (in_node && in_node->in) {
+-            lock[in_node->in->common.stream_type] = &in_node->in->common.lock;
+-             if (lock[in_node->in->common.stream_type] &&
+-                ((in_node->in->common.stream_type == ASTREAM_CAPTURE_PRIMARY)
+-                || (in_node->in->common.stream_type == ASTREAM_CAPTURE_CALL))) {
+-                pthread_mutex_lock(lock[in_node->in->common.stream_type]);
+-                /* WDMA PCM re-open for path change during call or when entering or ending call*/
+-                if (((path_changed && isCallMode(adev)) ||
+-                    (call_state_changed && isAPCallMode(adev)) ||
+-                    (isCPCallMode(adev) && (in_node->in->common.stream_type == ASTREAM_CAPTURE_PRIMARY) && isCallRecording(in_node->in->requested_source)) ||
+-                    (!isCPCallMode(adev) && (in_node->in->common.stream_type == ASTREAM_CAPTURE_CALL || in_node->in->common.stream_type == ASTREAM_CAPTURE_PRIMARY))) &&
+-                    in_node->in->common.proxy_stream && in_node->in->common.stream_status == STATUS_PLAYING) {
+-                    proxy_stop_capture_stream((void *)(in_node->in->common.proxy_stream));
+-                    proxy_close_capture_stream((void *)(in_node->in->common.proxy_stream));
+-                    in_node->in->pcm_reconfig = true;
+-                } else {
+-                    pthread_mutex_unlock(lock[in_node->in->common.stream_type]);
+-                    lock[in_node->in->common.stream_type] = NULL;
+-                }
++        in_node = node_to_item(node, struct capture_stream, node);
++        if (in_node && in_node->in &&
++            ((in_node->in->common.stream_type == ASTREAM_CAPTURE_PRIMARY) ||
++             (in_node->in->common.stream_type == ASTREAM_CAPTURE_CALL))) {
++            pthread_mutex_t *m = &in_node->in->common.lock;
++            pthread_mutex_lock(m);
++            /* WDMA PCM re-open for path change during call or when entering or ending call */
++            if (((path_changed && isCallMode(adev)) ||
++                (call_state_changed && isAPCallMode(adev)) ||
++                (isCPCallMode(adev) && (in_node->in->common.stream_type == ASTREAM_CAPTURE_PRIMARY) && isCallRecording(in_node->in->requested_source)) ||
++                (!isCPCallMode(adev) && (in_node->in->common.stream_type == ASTREAM_CAPTURE_CALL || in_node->in->common.stream_type == ASTREAM_CAPTURE_PRIMARY))) &&
++                in_node->in->common.proxy_stream && in_node->in->common.stream_status == STATUS_PLAYING &&
++                lock_cnt < 64) {
++                proxy_stop_capture_stream((void *)(in_node->in->common.proxy_stream));
++                proxy_close_capture_stream((void *)(in_node->in->common.proxy_stream));
++                in_node->in->pcm_reconfig = true;
++                locks[lock_cnt++] = m;
++            } else {
++                pthread_mutex_unlock(m);
+             }
+         }
+     }
+@@ -926,9 +979,8 @@ void update_call_stream(struct stream_out *out, audio_devices_t current_devices,
+ 
+     pthread_mutex_unlock(&adev->lock);
+ 
+-    for(int idx = 0; idx < ASTREAM_MAX; idx++) {
+-        if(lock[idx] != NULL)
+-            pthread_mutex_unlock(lock[idx]);
++    for (int idx = 0; idx < lock_cnt; idx++) {
++        pthread_mutex_unlock(locks[idx]);
+     }
+ }
+ 
+@@ -1252,9 +1304,14 @@ bool adev_set_route(void *stream, audio_usage_type usage_type, bool set, force_r
+                     /* Route Change Case */
+                     if ((adev->fm_need_route == false)&&(((adev->active_capture_ausage == new_capture_ausage) &&
+                         (adev->active_capture_device == new_capture_device))||
++                        (isCPCallMode(adev) && is_usage_CPCall(adev->active_capture_ausage) &&
++                         !is_usage_CPCall(new_capture_ausage))||
+                         ((isFMRadioOn(adev)) && (new_capture_ausage != AUSAGE_CAMCORDER)))) {
+-                        // Requested same usage and same device, skip!!!
+-                        ALOGI("%s-%s-3: skip re-route as same device(%s) and same usage(%s)",
++                        // Preserve active CP call capture path (e.g. incall_music downlink tap + mic)
++                        new_capture_ausage   = adev->active_capture_ausage;
++                        new_capture_device   = adev->active_capture_device;
++                        new_capture_modifier = adev->active_capture_modifier;
++                        ALOGI("%s-%s-3: skip re-route, keeping device(%s) and usage(%s)",
+                               stream_table[in->common.stream_type], __func__,
+                               device_table[new_capture_device], usage_table[new_capture_ausage]);
+                     } else {
+@@ -1610,24 +1667,32 @@ static int out_standby(struct audio_stream *stream)
+         pthread_mutex_lock(&adev->lock);
+         if (adev->is_playback_path_routed) {
+             if (out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC &&
++                has_other_active_incall_music(adev, out)) {
++                ALOGI("%s-%s: another incall_music stream active, skipping standby re-route",
++                      stream_table[out->common.stream_type], __func__);
++            } else if (out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC &&
+                 adev->incallmusic_on && isCPCallMode(adev)) {
+                 ALOGI("%s-%s: try to re-route to call path for standby", stream_table[out->common.stream_type], __func__);
+-                // Incall-music should be disabled before re-routing call path, to get proper call path
+-                adev->incallmusic_on = false;
+-                if (adev->primary_output){
++                set_incall_music_active(adev, false);
++                if (adev->primary_output) {
+                     pthread_mutex_unlock(&adev->lock);
+                     pthread_mutex_unlock(&out->common.lock);
+                     update_call_stream(adev->primary_output, adev->primary_output->common.requested_devices, adev->primary_output->common.requested_devices);
+-                    proxy_start_voice_call(adev->proxy);
+                     pthread_mutex_lock(&out->common.lock);
+                     pthread_mutex_lock(&adev->lock);
+-                }
+-                else
++                    if (isCPCallMode(adev)) {
++                        proxy_start_voice_call(adev->proxy);
++                        if (adev->voice) {
++                            voice_set_call_active(adev->voice, true);
++                            voice_set_mic_mute(adev->voice, adev->mic_mute);
++                        }
++                    }
++                } else
+                     ALOGW("%s-%s: Call routing skipped", stream_table[out->common.stream_type], __func__);
+             } else {
+                 ALOGI("%s-%s: try to unroute for standby", stream_table[out->common.stream_type], __func__);
+-                if (out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC)
+-                    adev->incallmusic_on = false;
++                if (out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC && adev->incallmusic_on)
++                    set_incall_music_active(adev, false);
+                 adev_set_route((void *)out, AUSAGE_PLAYBACK, UNROUTE, NON_FORCE_ROUTE);
+             }
+         }
+@@ -1719,10 +1784,7 @@ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
+         audio_devices_t current_devices = out->common.requested_devices;
+         bool need_routing = false;
+ 
+-        if(out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC && isUSBHeadsetConnect(adev) && requested_devices == AUDIO_DEVICE_OUT_TELEPHONY_TX && isCallMode(adev)){
+-            requested_devices = AUDIO_DEVICE_OUT_EARPIECE;
+-            ALOGD("%s-%s: incall music (usb) -> requested_devices = AUDIO_DEVICE_OUT_EARPIECE", stream_table[out->common.stream_type], __func__);
+-        }
++        /* Preserve requested_devices for TELEPHONY_TX (including USB headset calls) */
+         /*
+          * AudioFlinger informs Audio path is this device.
+          * AudioHAL has to decide to do actual routing or not.
+@@ -1747,9 +1809,11 @@ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
+             if (is_primary_output(adev, out) && (popcount(requested_devices) == 2)) {
+                 need_routing = true;
+             }
+-            // Actual routing is needed at CP Voice Call routing request or device change request
+-            if ((output_drives_call(adev, out) && isCallMode(adev)) ||
+-                (adev->is_playback_path_routed || (out->common.stream_status > STATUS_STANDBY))) {
++            /* Defer incall_music routing to out_write() on non-zero audio so APM's idle Mic->TX patch
++             * never hijacks normal cellular calls away from the physical mic (UAIF0 -> NSRC1). */
++            if (out->common.stream_type != ASTREAM_PLAYBACK_INCALL_MUSIC &&
++                ((output_drives_call(adev, out) && isCallMode(adev)) ||
++                 (adev->is_playback_path_routed || (out->common.stream_status > STATUS_STANDBY)))) {
+                 need_routing = true;
+             }
+ 
+@@ -1773,12 +1837,7 @@ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
+                         || (isAPCallMode(adev) && adev->active_input && (adev->active_input->common.stream_status > STATUS_STANDBY)))
+                         out->force = CALL_DRIVE;
+ 
+-                    // update incall-music if routing is request for incall-music stream
+-                    if (out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC && isCPCallMode(adev) &&
+-                        requested_devices != AUDIO_DEVICE_NONE) {
+-                        adev->incallmusic_on = true;
+-                        ALOGD("%s-%s: enable Incall Music = %d", stream_table[out->common.stream_type], __func__, adev->incallmusic_on);
+-                    }
++                    /* incall_music activation happens in out_write() under adev->lock on real audio */
+                 } else {
+                     adev->current_devices = requested_devices;
+                     ALOGD("%s-%s: adev->current_devices = %d", stream_table[out->common.stream_type], __func__, adev->current_devices);
+@@ -1814,14 +1873,16 @@ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
+                                   stream_table[out->common.stream_type], __func__);
+                         }
+ 
+-                        /* Set Volume to RIL-Client */
+-                        voice_set_volume(adev->voice, adev->voice_volume);
++                        /* Set Volume to RIL-Client (full scale while incall_music redirects RX) */
++                        float ril_vol = adev->incallmusic_on ? 1.0f : adev->voice_volume;
++                        voice_set_volume(adev->voice, ril_vol);
+                         ALOGV("%s-%s: RIL Volume Updated with %f",
+-                              stream_table[out->common.stream_type],__func__, adev->voice_volume);
++                              stream_table[out->common.stream_type],__func__, ril_vol);
+                     }
+                 }
+             } else {
+-                if (!is_primary_output(adev, out)) {
++                if (!is_primary_output(adev, out) &&
++                    out->common.stream_type != ASTREAM_PLAYBACK_INCALL_MUSIC) {
+                     adev->current_devices = requested_devices;
+                     ALOGD("%s-%s: adev->current_devices = %d", stream_table[out->common.stream_type], __func__, adev->current_devices);
+                 }
+@@ -2023,6 +2084,30 @@ static ssize_t out_write(struct audio_stream_out *stream, const void* buffer, si
+     //ALOGVV("%s-%s: enter", stream_table[out->common.stream_type], __func__);
+ 
+     pthread_mutex_lock(&out->common.lock);
++    if (out->common.stream_status == STATUS_STANDBY &&
++        out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC) {
++        /* Do not claim D1p on all-zero silence (prevents APM mic->TX patch from stealing D1p or breaking normal calls) */
++        bool nonzero = false;
++        if (buffer && bytes > 0) {
++            const uint8_t *bp = (const uint8_t *)buffer;
++            for (size_t i = 0; i < bytes; i++) {
++                if (bp[i] != 0) { nonzero = true; break; }
++            }
++        }
++        pthread_mutex_lock(&adev->lock);
++        bool cp_call = isCPCallMode(adev);
++        bool other_active = has_other_active_incall_music(adev, out);
++        pthread_mutex_unlock(&adev->lock);
++        if (!cp_call || !nonzero || other_active) {
++            useconds_t pace = stream_pace_us(bytes, out->common.requested_sample_rate,
++                audio_channel_count_from_out_mask(out->common.requested_channel_mask), out->common.requested_format);
++            pthread_mutex_unlock(&out->common.lock);
++            usleep(pace);
++            return bytes;
++        }
++        ALOGI("incall_music-out_write: claiming D1p on non-zero audio (sr=%u ch=0x%x bytes=%zu)",
++              out->common.requested_sample_rate, out->common.requested_channel_mask, bytes);
++    }
+     if (out->common.stream_status == STATUS_STANDBY) {
+         out->common.stream_status = STATUS_READY;
+         ALOGI("%s-%s: transited to Ready", stream_table[out->common.stream_type], __func__);
+@@ -2031,9 +2116,7 @@ static ssize_t out_write(struct audio_stream_out *stream, const void* buffer, si
+         pthread_mutex_lock(&adev->lock);
+         if (out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC && isCPCallMode(adev)) {
+             ALOGI("%s-%s: try to route incall-music call path", stream_table[out->common.stream_type], __func__);
+-            /* Incall-music should be enabled before routing call path, to get proper call path,
+-                 incase if standby is called and re-started */
+-            adev->incallmusic_on = true;
++            set_incall_music_active(adev, true);
+             adev_set_route((void *)out, AUSAGE_PLAYBACK, ROUTE, CALL_DRIVE);
+         } else if (!adev->is_playback_path_routed) {
+             ALOGI("%s-%s: try to route for playback", stream_table[out->common.stream_type], __func__);
+@@ -2060,6 +2143,18 @@ static ssize_t out_write(struct audio_stream_out *stream, const void* buffer, si
+         if (ret != 0) {
+             ALOGE("%s-%s: failed to open Proxy Playback Stream!",
+                   stream_table[out->common.stream_type], __func__);
++            out->common.stream_status = STATUS_STANDBY;
++            if (out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC) {
++                pthread_mutex_lock(&adev->lock);
++                if (!has_other_active_incall_music(adev, out))
++                    set_incall_music_active(adev, false);
++                pthread_mutex_unlock(&adev->lock);
++                useconds_t pace = stream_pace_us(bytes, out->common.requested_sample_rate,
++                    audio_channel_count_from_out_mask(out->common.requested_channel_mask), out->common.requested_format);
++                pthread_mutex_unlock(&out->common.lock);
++                usleep(pace);
++                return bytes;
++            }
+             pthread_mutex_unlock(&out->common.lock);
+             return ret;
+         } else {
+@@ -2103,11 +2198,20 @@ static ssize_t out_write(struct audio_stream_out *stream, const void* buffer, si
+                 voip_need_mute = true;
+             }
+ 
+-            if(out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC &&
+-                (isUSBHeadsetConnect(adev) || !isCallMode(adev)) && out->common.stream_status == STATUS_PLAYING) {
+-                pthread_mutex_unlock(&out->common.lock);
+-                return 0;
+-            } else {
++            if (out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC &&
++                out->common.stream_status == STATUS_PLAYING) {
++                pthread_mutex_lock(&adev->lock);
++                bool cp_call = isCPCallMode(adev);
++                pthread_mutex_unlock(&adev->lock);
++                if (!cp_call) {
++                    useconds_t pace = stream_pace_us(bytes, out->common.requested_sample_rate,
++                        audio_channel_count_from_out_mask(out->common.requested_channel_mask), out->common.requested_format);
++                    pthread_mutex_unlock(&out->common.lock);
++                    usleep(pace);
++                    return bytes;
++                }
++            }
++            {
+                wrote = proxy_write_playback_buffer((void *)(out->common.proxy_stream), (void *)buffer, (int)bytes);
+                if (wrote >= 0) {
+                    if (out->common.stream_status == STATUS_IDLE) {
+@@ -2915,6 +3019,23 @@ static ssize_t in_read(struct audio_stream_in *stream, void* buffer, size_t byte
+ 
+     pthread_mutex_lock(&in->common.lock);
+ 
++    /* Never keep/open WDMA1 from non-call-recording primary_in during CP call: prevents DSP crash & downlink EBUSY */
++    if (in->common.stream_type == ASTREAM_CAPTURE_PRIMARY && !isCallRecording(in->requested_source)) {
++        pthread_mutex_lock(&adev->lock);
++        bool cp_call = isCPCallMode(adev);
++        pthread_mutex_unlock(&adev->lock);
++        if (cp_call) {
++            if (in->common.stream_status > STATUS_STANDBY)
++                stop_active_input(in);
++            memset(buffer, 0, bytes);
++            useconds_t pace = stream_pace_us(bytes, in->common.requested_sample_rate,
++                audio_channel_count_from_in_mask(in->common.requested_channel_mask), in->common.requested_format);
++            pthread_mutex_unlock(&in->common.lock);
++            usleep(pace);
++            return bytes;
++        }
++    }
++
+     if (in->pcm_reconfig) {
+         ALOGD(" %s: pcm reconfig", __func__);
+         stop_active_input(in);
+@@ -3244,8 +3365,14 @@ static int adev_set_voice_volume(struct audio_hw_device *dev, float volume)
+     }
+ 
+     pthread_mutex_lock(&adev->lock);
+-    if (adev->voice && voice_is_call_mode(adev->voice))
+-        voice_set_volume(adev->voice, volume);
++    if (adev->voice && voice_is_call_mode(adev->voice)) {
++        if (adev->incallmusic_on) {
++            ALOGI("device-%s: keeping RIL RX volume at 1.0 while incall_music is active (saved=%f)", __func__, volume);
++            voice_set_volume(adev->voice, 1.0f);
++        } else {
++            voice_set_volume(adev->voice, volume);
++        }
++    }
+     else if (adev->voice_volume == 0.0 &&
+             (get_active_playback_count(adev, primary_output) > 0) &&
+             (primary_output->force == FORCE_ROUTE && primary_output->rollback_devices != AUDIO_DEVICE_NONE)) {
+@@ -3301,13 +3428,14 @@ static int adev_set_mode(struct audio_hw_device *dev, audio_mode_t mode)
+         adev->previous_amode = adev->amode;;
+         adev->amode = mode;
+         ALOGD("device-%s: changed audio mode from (%s) to (%s)", __func__,
+-              audiomode_table[(int)adev->previous_amode], audiomode_table[(int)adev->amode]);
++              audiomode_name(adev->previous_amode), audiomode_name(adev->amode));
+ 
+         proxy_set_audiomode(adev->proxy, (int)mode);
+ 
+         if (adev->voice) {
+-            if ((mode == AUDIO_MODE_NORMAL || mode == AUDIO_MODE_IN_COMMUNICATION) &&
+-                 voice_is_call_active(adev->voice)) {
++            if (mode != AUDIO_MODE_IN_CALL &&
++                 (voice_is_call_active(adev->voice) || adev->previous_amode == AUDIO_MODE_IN_CALL)) {
++                adev->incallmusic_on = false;
+                 /* Change from Voice Call Mode to Normal Mode */
+                 /* Reset keep mode state, don't need to backup voip mode after call end */
+                 adev->voice->keep_call_mode = false;
+@@ -3352,8 +3480,16 @@ static int adev_set_mic_mute(struct audio_hw_device *dev, bool state)
+     struct audio_device *adev = (struct audio_device *)dev;
+ 
+     pthread_mutex_lock(&adev->lock);
+-    if (adev->voice && (adev->mic_mute != state))
+-        voice_set_mic_mute(adev->voice, state);
++    if (adev->voice && (adev->mic_mute != state)) {
++        /* When incall_music injects via SIFS2->NSRC1, physical mic (UAIF0) is disconnected;
++         * muting RIL TX would silence the injected uplink too. */
++        if (adev->incallmusic_on && state) {
++            ALOGI("device-%s: suppressing RIL TX mute while incall_music is active", __func__);
++            voice_set_mic_mute(adev->voice, false);
++        } else {
++            voice_set_mic_mute(adev->voice, state);
++        }
++    }
+     adev->mic_mute = state;
+     ALOGD("device-%s: set MIC Mute to (%d)", __func__, (int)state);
+     pthread_mutex_unlock(&adev->lock);
+@@ -3606,7 +3742,12 @@ static int adev_open_output_stream(
+     out->common.stream_type = ASTREAM_NONE;
+     out->common.stream_usage = AUSAGE_NONE;
+ 
+-    if (flags == AUDIO_OUTPUT_FLAG_NONE) {
++    if ((devices & AUDIO_DEVICE_OUT_TELEPHONY_TX) != 0) {
++        /* PSTN call audio interception: injection stream bound for CP Tx */
++        ALOGI("device-%s: requested to open Telephony Tx (incall music) playback stream", __func__);
++        out->common.stream_type = ASTREAM_PLAYBACK_INCALL_MUSIC;
++        out->common.stream_usage = AUSAGE_INCALL_MUSIC;
++    } else if (flags == AUDIO_OUTPUT_FLAG_NONE) {
+         /* Case: No Attributes Playback Stream */
+         if (devices == AUDIO_DEVICE_OUT_AUX_DIGITAL) {
+             /* Sub-Case: Playback with Aux Digital */
+@@ -3782,21 +3923,21 @@ static int adev_open_output_stream(
+     // In general, this stream will be opened at Null Configuration.
+     // So it needs to update configuration as actual value
+     if (out->common.stream_type == ASTREAM_PLAYBACK_USB_DEVICE ||
+-        out->common.stream_type == ASTREAM_PLAYBACK_AUX_DIGITAL) {
+-        if ((config->sample_rate == 0) || (out->common.stream_type == ASTREAM_PLAYBACK_USB_DEVICE)) {
+-            // In case of Sampling Rate for USB, it needs to update anytime
+-            // because Sampling Rate can be changed by alsa_util library.
++        out->common.stream_type == ASTREAM_PLAYBACK_AUX_DIGITAL ||
++        out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC) {
++        bool force_hw_cfg = (out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC);
++        if (force_hw_cfg || (config->sample_rate == 0) || (out->common.stream_type == ASTREAM_PLAYBACK_USB_DEVICE)) {
+             config->sample_rate = proxy_get_actual_sampling_rate(out->common.proxy_stream);
+             out->common.requested_sample_rate = config->sample_rate;
+         }
+ 
+-        if (config->channel_mask == AUDIO_CHANNEL_NONE) {
++        if (force_hw_cfg || config->channel_mask == AUDIO_CHANNEL_NONE) {
+             config->channel_mask = audio_channel_out_mask_from_count(
+                                          proxy_get_actual_channel_count(out->common.proxy_stream));
+             out->common.requested_channel_mask = config->channel_mask;
+         }
+ 
+-        if (config->format == AUDIO_FORMAT_DEFAULT) {
++        if (force_hw_cfg || config->format == AUDIO_FORMAT_DEFAULT) {
+             config->format = (audio_format_t)proxy_get_actual_format(out->common.proxy_stream);
+             out->common.requested_format = config->format;
+         }
+@@ -3881,6 +4022,11 @@ static void adev_close_output_stream(
+             adev->compress_output = NULL;
+         }
+ 
++        if (out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC &&
++            adev->incallmusic_on && !has_other_active_incall_music(adev, out)) {
++            set_incall_music_active(adev, false);
++        }
++
+         pthread_mutex_unlock(&adev->lock);
+         pthread_mutex_unlock(&out->common.lock);
+ 
+@@ -3889,10 +4035,6 @@ static void adev_close_output_stream(
+                 destroy_offload_callback_thread(out);
+         }
+ 
+-        if (out->common.stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC) {
+-            adev->incallmusic_on = false;
+-        }
+-
+         pthread_mutex_lock(&out->common.lock);
+         proxy_destroy_playback_stream(out->common.proxy_stream);
+         out->common.proxy_stream = NULL;
+@@ -3982,9 +4124,9 @@ static int adev_open_input_stream(
+     if (flags == AUDIO_INPUT_FLAG_NONE || (flags & AUDIO_INPUT_FLAG_VOIP_TX) != 0)
+ #endif
+     {
+-      if (isCPCallMode(adev) &&
+-          is_usage_CPCall(adev->active_capture_ausage) &&
+-          isCallRecording(in->requested_source)) {
++      if (isCallRecording(in->requested_source) &&
++          (devices == AUDIO_DEVICE_IN_TELEPHONY_RX ||
++           (isCPCallMode(adev) && is_usage_CPCall(adev->active_capture_ausage)))) {
+             /* Case: CP Voice Call Recording Stream */
+             ALOGI("device-%s: requested to open CP Voice Call Recording stream", __func__);
+             in->common.stream_type = ASTREAM_CAPTURE_CALL;
+diff --git a/libaudio/audiohal_comv1/proxy/audio_proxy.c b/libaudio/audiohal_comv1/proxy/audio_proxy.c
+index 194b8f5..a95633d 100644
+--- a/libaudio/audiohal_comv1/proxy/audio_proxy.c
++++ b/libaudio/audiohal_comv1/proxy/audio_proxy.c
+@@ -420,6 +420,10 @@ static int get_pcm_device_number(void *proxy, void *proxy_stream)
+             case ASTREAM_PLAYBACK_AUX_DIGITAL:
+                 pcm_device_number = AUX_PLAYBACK_DEVICE;
+                 break;
++
++            case ASTREAM_PLAYBACK_INCALL_MUSIC:
++                pcm_device_number = INCALL_MUSIC_PLAYBACK_DEVICE;
++                break;
+ #ifdef SUPPORT_USB_OFFLOAD
+             case ASTREAM_PLAYBACK_DIRECT:
+                 pcm_device_number = DIRECT_PLAYBACK_DEVICE;
+@@ -430,7 +434,8 @@ static int get_pcm_device_number(void *proxy, void *proxy_stream)
+                 break;
+ 
+             case ASTREAM_CAPTURE_CALL:
+-                pcm_device_number = CALL_RECORD_DEVICE;
++                pcm_device_number = (apstream->stream_usage == AUSAGE_INCALL_DOWNLINK)
++                    ? INCALL_DOWNLINK_DEVICE : CALL_RECORD_DEVICE;
+                 break;
+ 
+             case ASTREAM_CAPTURE_LOW_LATENCY:
+@@ -462,13 +467,16 @@ static int get_pcm_device_number(void *proxy, void *proxy_stream)
+ static void disable_loop_pcmnode(struct pcm **pcm, int card, int device, char *name, char mode)
+ {
+     char pcm_path[MAX_PCM_PATH_LEN];
++    struct pcm *node = *pcm;
+ 
+-    if (*pcm) {
++    if (node) {
++        *pcm = NULL;
+         snprintf(pcm_path, sizeof(pcm_path), "/dev/snd/pcmC%uD%u%c", card, device, mode);
+ 
+-        pcm_stop(*pcm);
+-        pcm_close(*pcm);
+-        *pcm = NULL;
++        /* bad_pcm from failed pcm_open has ops==NULL; pcm_stop dereferences ops */
++        if (pcm_is_ready(node))
++            pcm_stop(node);
++        pcm_close(node);
+         ALOGI("proxy-%s: %s PCM Device(%s) is stopped & closed!", __func__, name, pcm_path);
+     }
+ }
+@@ -3165,6 +3173,12 @@ void *proxy_create_playback_stream(void *proxy, int type, void *config, char *ad
+ 
+             break;
+ 
++        case ASTREAM_PLAYBACK_INCALL_MUSIC:
++            apstream->sound_card = INCALL_MUSIC_PLAYBACK_CARD;
++            apstream->sound_device = get_pcm_device_number(aproxy, apstream);
++            apstream->pcmconfig = pcm_config_incall_music;
++            break;
++
+         case ASTREAM_PLAYBACK_AUX_DIGITAL:
+             apstream->sound_card = AUX_PLAYBACK_CARD;
+             apstream->sound_device = get_pcm_device_number(aproxy, apstream);
+@@ -3512,6 +3526,14 @@ int proxy_write_playback_buffer(void *proxy_stream, void* buffer, int bytes)
+                     stream_table[apstream->stream_type], __func__, (unsigned int)bytes, wrote);
+         }
+     } else {
++        if (apstream->pcm == NULL && apstream->stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC) {
++            if (proxy_open_playback_stream(apstream, 0, NULL) != 0 || apstream->pcm == NULL) {
++                skip_pcm_processing(apstream, bytes);
++                wrote = bytes;
++                save_written_frames(apstream, wrote);
++                return wrote;
++            }
++        }
+         if (apstream->pcm) {
+             void *proc_buf_out = buffer;
+             int dst_buffer_size = bytes;
+@@ -3562,7 +3584,18 @@ int proxy_write_playback_buffer(void *proxy_stream, void* buffer, int bytes)
+             } else {
+                 ALOGE("%s-%s: failed to write to PCM Device with %s",
+                       stream_table[apstream->stream_type], __func__, pcm_get_error(apstream->pcm));
+-                skip_pcm_processing(apstream, wrote);
++                if (apstream->stream_type == ASTREAM_PLAYBACK_INCALL_MUSIC) {
++                    /* Reopen PCM so DAPM binds to updated SIFS2/UAIF3 route after call transition */
++                    pcm_close(apstream->pcm);
++                    apstream->pcm = NULL;
++                    if (proxy_open_playback_stream(apstream, 0, NULL) == 0 && apstream->pcm) {
++                        ret = pcm_write(apstream->pcm, (void *)proc_buf_out, (unsigned int)dst_buffer_size);
++                        ALOGI("%s-%s: reopened incall_music PCM after write error (retry ret=%d)",
++                              stream_table[apstream->stream_type], __func__, ret);
++                    }
++                }
++                if (ret != 0)
++                    skip_pcm_processing(apstream, bytes);
+             }
+             wrote = bytes;
+             save_written_frames(apstream, wrote);
+@@ -4112,9 +4145,15 @@ void *proxy_create_capture_stream(void *proxy, int type, int usage, void *config
+             break;
+ 
+         case ASTREAM_CAPTURE_CALL:
+-            apstream->sound_card = CALL_RECORD_CARD;
+-            apstream->sound_device = get_pcm_device_number(aproxy, apstream);
+-            apstream->pcmconfig = pcm_config_call_record;
++            if (apstream->stream_usage == AUSAGE_INCALL_DOWNLINK) {
++                apstream->sound_card = INCALL_DOWNLINK_CARD;
++                apstream->sound_device = get_pcm_device_number(aproxy, apstream);
++                apstream->pcmconfig = pcm_config_incall_downlink;
++            } else {
++                apstream->sound_card = CALL_RECORD_CARD;
++                apstream->sound_device = get_pcm_device_number(aproxy, apstream);
++                apstream->pcmconfig = pcm_config_call_record;
++            }
+ 
+             check_conversion(apstream);
+             break;
+@@ -4368,6 +4407,12 @@ int proxy_open_capture_stream(void *proxy_stream, int32_t min_size_frames, void
+     }
+ #endif
+ 
++    if (apstream->stream_type == ASTREAM_CAPTURE_CALL &&
++        apstream->stream_usage == AUSAGE_INCALL_DOWNLINK) {
++        proxy_set_mixer_value_string(aproxy, "ABOX NSRC0", "UAIF4");
++        proxy_set_mixer_value_string(aproxy, "ABOX SIFM0", "WDMA");
++    }
++
+     /* Get PCM Device */
+     sound_card = apstream->sound_card;
+     sound_device = apstream->sound_device;
+@@ -4636,9 +4681,15 @@ int proxy_reconfig_capture_usage(void *proxy_stream, int type, int usage)
+ 
+         case ASTREAM_CAPTURE_CALL:
+             apstream->stream_type = stream_type;
+-            apstream->sound_card = CALL_RECORD_CARD;
+-            apstream->sound_device = get_pcm_device_number(aproxy, apstream);
+-            apstream->pcmconfig = pcm_config_call_record;
++            if (apstream->stream_usage == AUSAGE_INCALL_DOWNLINK) {
++                apstream->sound_card = INCALL_DOWNLINK_CARD;
++                apstream->sound_device = get_pcm_device_number(aproxy, apstream);
++                apstream->pcmconfig = pcm_config_incall_downlink;
++            } else {
++                apstream->sound_card = CALL_RECORD_CARD;
++                apstream->sound_device = get_pcm_device_number(aproxy, apstream);
++                apstream->pcmconfig = pcm_config_call_record;
++            }
+ 
+             check_conversion(apstream);
+             break;
+@@ -6195,9 +6246,10 @@ void proxy_set_board_info(void *proxy)
+     strlcpy(info_file_name, BOARD_INFO_XML_PATH, MAX_MIXER_NAME_LEN);
+ 
+     file = fopen(info_file_name, "r");
+-    if (file == NULL)
++    if (file == NULL) {
+         ALOGE("proxy-%s: open error: %s, file=%s", __func__, strerror(errno), info_file_name);
+-    else
++        return;
++    } else
+         ALOGI("proxy-%s: Board info file name is %s", __func__, info_file_name);
+ 
+     parser = XML_ParserCreate(NULL);
