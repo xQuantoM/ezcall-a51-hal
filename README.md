@@ -21,7 +21,6 @@ Tested and verified on:
 | `source/stock/` | Original unpatched `audio_policy_configuration.xml` and `mixer_paths*.xml` for diffing |
 | `source/build_proxy.sh`, `build_hal.sh`, `patch_mixer_xml.py`, `make_hal_module.py` | Standalone NDK build, mixer XML generator, and Magisk packaging scripts |
 | `scripts/` | On-device verification & helper scripts (`checkhal4.sh`, `killtest2.sh`, `test_intercept2.sh`, `livecheck.sh`, `restoremix.sh`, `deploy_all.sh`) |
-| `journey.md` | Full chronological reverse-engineering and debugging log |
 
 ---
 
@@ -54,7 +53,7 @@ Tested and verified on:
   3. Turn Bluetooth ON and pair your iPhone (or receiver phone) via QR code.
 - Place a test PSTN call from the receiver and confirm audio works cleanly in both directions with no leak on the A51.
 
-> **Why official EzCall works (no fork required):** Earlier testing in `journey.md` hit `HandsetIsolationException` (`getMicMute error -38`) when Android fell back to the stub HAL (`audio.primary.default.so`), and initial bring-up used a temporary fork APK. With this patched Exynos HAL loaded cleanly under SELinux Enforcing, `adev_set_mic_mute` and `adev_get_mic_mute` are implemented natively (returning `0` and reporting muted state to Android while keeping RIL cellular TX unmuted during injection), so official `ehsatn/EZcall` releases work without a fork.
+> **Why official EzCall works (no fork required):** `HandsetIsolationException` (`getMicMute error -38`) only happens if Android falls back to the stub HAL (`audio.primary.default.so`). With this patched Exynos HAL loaded cleanly under SELinux Enforcing, `adev_set_mic_mute` and `adev_get_mic_mute` are implemented natively (returning `0` and reporting muted state to Android while keeping RIL cellular TX unmuted during injection), so official `ehsatn/EZcall` releases work without a fork.
 
 ### Step 3 — Verify (Optional, via ADB)
 Push `scripts/checkhal4.sh`, `scripts/killtest2.sh`, and `scripts/test_intercept2.sh` to `/data/local/tmp/` and run:
@@ -127,7 +126,7 @@ You do **not** need a 150 GB full LineageOS sync. The binaries build standalone 
 
 - **`intercept=false` after reboot:** Run `scripts/checkhal4.sh`. If `exynos9611 maps: 0` / `default maps: 4`, check `logcat` for `tcontext=u:object_r:unlabeled` — make sure `.so` files have `u:object_r:vendor_file:s0`.
 - **No sound / stuck tone after experimenting:** Reboot to reset the Exynos Calliope ABOX DSP, or run `scripts/restoremix.sh` if mixer controls were altered manually.
-- **Official EzCall reports handset isolation warning on a future update:** Verify `checkhal4.sh` shows the patched Exynos HAL is loaded (not `default`). If an upstream EzCall update adds a new device-specific check, inspect `logcat -s EzcallRelay` and check `journey.md`.
+- **Official EzCall reports handset isolation warning on a future update:** Verify `checkhal4.sh` shows the patched Exynos HAL is loaded (not `default`). If an upstream EzCall update adds a new device-specific check, inspect `logcat -s EzcallRelay`.
 
 ---
 
